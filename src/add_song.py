@@ -6,6 +6,7 @@ from typing import TypedDict, cast
 
 import yt_dlp
 from youtube_search import YoutubeSearch
+from yt_dlp.utils import remove_terminal_sequences
 
 from bpm import SAMPLE_RATE, analyze_audio, compute_bpm
 from utils import (
@@ -92,6 +93,7 @@ def download_selected_songs(
         return
 
     FORMAT = "ogg"
+    failed: list[str] = []
 
     for row in rows:
         name = row[0]
@@ -135,11 +137,13 @@ def download_selected_songs(
             }
 
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            error_code = ydl.download([url])
-            if error_code:
+            try:
+                ydl.download([url])
+            except yt_dlp.utils.DownloadError as e:
+                failed.append(name)
                 messagebox.showerror(
                     "Download Error",
-                    f"Failed to download {name}. Please check the URL or your internet connection.",
+                    f"Failed to download {name}:\n\n{remove_terminal_sequences(str(e))}",
                 )
                 continue
 
@@ -172,7 +176,12 @@ def download_selected_songs(
 
     frame.destroy()  # Close the add song frame
     create_add_frame(tab=tab, songs_folder=songs_folder)  # Recreate the add song frame
-    messagebox.showinfo("Download Complete", "All songs downloaded successfully!")
+    messagebox.showwarning(
+        "Download Complete",
+        "Some songs failed to download:\n\n" + "\n".join(failed)
+        if failed
+        else "All songs downloaded successfully!",
+    )
 
 
 def create_add_frame(tab: ttk.Frame, songs_folder: StringVar) -> None:
