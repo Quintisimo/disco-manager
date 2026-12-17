@@ -1,64 +1,109 @@
-import random
 import json
+import os
+import random
+from tkinter import StringVar, filedialog, messagebox, ttk
+from typing import TypedDict, cast
 
-import cutie
 import yt_dlp
 from youtube_search import YoutubeSearch
+from yt_dlp.utils import remove_terminal_sequences
 
-from bpm import analyze_audio, compute_bpm, SAMPLE_RATE
-from utils import print_with_banner, format_views
+from bpm import SAMPLE_RATE, analyze_audio, compute_bpm
+from utils import (
+    create_entry_with_button,
+    format_views,
+    get_ffmpeg_path,
+    is_bundle,
+    resource_path,
+)
 
 
-def add_song(songs_folder):
-    video_list = []
-    add_song_to_video_list = True
+class YoutubeSearchResults(TypedDict):
+    title: str
+    channel: str
+    duration: str
+    views: str
+    id: str
 
-    def print_with_video_list(func):
-        print_with_banner(
-            lambda: print(
-                f"Songs to be downloaded: {[video['title'] for video in video_list]}\n"
-                if video_list
-                else "\r",
-                end="\n" if video_list else "",
-            )
+
+def get_search_results(
+    search: str, search_table: ttk.Treeview, download_table: ttk.Treeview
+) -> None:
+    results = cast(
+        list[YoutubeSearchResults], YoutubeSearch(search, max_results=10).to_dict()
+    )
+    search_table.delete(*search_table.get_children())  # Clear previous results
+
+    search_table.bind(
+        "<Double-1>",
+        lambda _: download_table.insert(
+            "",
+            "end",
+            values=search_table.item(search_table.selection())["values"],  # ty:ignore[no-matching-overload]
+        ),
+    )
+    download_table.bind(
+        "<Double-1>",
+        lambda _: download_table.delete(download_table.selection()),  # ty:ignore[invalid-argument-type]
+    )
+
+    for result in results:
+        values = (
+            result["title"],
+            result["channel"],
+            result["duration"],
+            format_views(result["views"]),
+            result["id"],
         )
-        return func()
+        search_table.insert("", "end", values=values)
 
-    while add_song_to_video_list:
-        search = print_with_video_list(lambda: input("Search for a song: "))
-        results = YoutubeSearch(search, max_results=10).to_dict()
-        titles = [
-            f"{result['title']} [{result['channel']}] [{result['duration']}] [{format_views(result['views'])}]"
-            for result in results
-        ]
 
-        try:
-            print_with_video_list(
-                lambda: print(
-                    "Select a song from the list below or <Ctrl+C> to search again:\n\nFormat: Title [Channel] [Duration] [views]"
-                )
-            )
-            video = results[cutie.select(titles)]
-            video_list.append(video)
-        finally:
-            add_song_to_video_list = print_with_video_list(
-                lambda: cutie.prompt_yes_or_no("Add another song?")
-            )
-            continue
+def create_results_table(frame: ttk.Frame, label_text: str) -> ttk.Treeview:
+    table_label = ttk.Label(frame, text=label_text)
+    table_label.pack(anchor="w", padx=10, pady=(10, 0))
+    table = ttk.Treeview(
+        frame, columns=("Title", "Channel", "Duration", "Views"), show="headings"
+    )
+    table.column("Title", width=400)
+    table.column("Channel", width=200)
+    table.column("Duration", width=60)
+    table.column("Views", width=60)
+    table.heading("Title", text="Title")
+    table.heading("Channel", text="Channel")
+    table.heading("Duration", text="Duration")
+    table.heading("Views", text="Views")
+    table.pack(anchor="w", fill="both", expand=True, padx=10, pady=(5, 10))
+    return table
 
-    if not video_list:
-        print("No songs selected. Exiting.")
+
+def download_selected_songs(
+    download_table: ttk.Treeview,
+    progress: ttk.Progressbar,
+    label: ttk.Label,
+    frame: ttk.Frame,
+    tab: ttk.Frame,
+    songs_folder: StringVar,
+) -> None:
+    rows = [
+        cast(tuple[str, str, str, str, str], download_table.item(row)["values"])
+        for row in download_table.get_children()
+    ]
+    if not rows:
+        print("No songs selected for download.")
         return
 
     FORMAT = "ogg"
+    failed: list[str] = []
 
-    for video in video_list:
-        name = video["title"]
-        url = f"https://www.youtube.com/watch?v={video['id']}"
-        folder = f"{songs_folder}/{name}"
+    for row in rows:
+        name = row[0]
+        channel = row[1]
+        url = f"https://www.youtube.com/watch?v={row[4]}"
+        folder = f"{songs_folder.get()}/{name}"
         song_path = f"{folder}/Audio"
 
-        print_with_banner(lambda: print(f"Downloading {name}..."))
+        label.config(text=f"Downloading {name}...")
+        frame.update_idletasks()
 
         ydl_opts = {
             "quiet": True,
@@ -71,7 +116,7 @@ def add_song(songs_folder):
                     "preferredquality": "192",  # bitrate in kbps (optional)
                 }
             ],
-            "extractor-args": "youtube:player_js_version=actual",
+            "extractor_args": {"youtube": {"player_js_version": ["actual"]}},
             "postprocessor_args": {
                 # sample rate + EBU R128 loudness normalization to -14 LUFS → ffmpeg
                 "extractaudio": [
@@ -83,13 +128,26 @@ def add_song(songs_folder):
             },
         }
 
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            error_code = ydl.download([url])
-            if error_code:
-                print(f"Download failed with error code: {error_code}")
-                exit(1)
+        if is_bundle():
+            ydl_opts["ffmpeg_location"] = get_ffmpeg_path()
+            ydl_opts["js_runtimes"] = {
+                "deno": {
+                    "path": resource_path("deno.exe" if os.name == "nt" else "deno")
+                }
+            }
 
-            leading, trailing, duration = analyze_audio(f"{song_path}.{FORMAT}")
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            try:
+                ydl.download([url])
+            except yt_dlp.utils.DownloadError as e:
+                failed.append(name)
+                messagebox.showerror(
+                    "Download Error",
+                    f"Failed to download {name}:\n\n{remove_terminal_sequences(str(e))}",
+                )
+                continue
+
+            leading, trailing, _ = analyze_audio(f"{song_path}.{FORMAT}")
 
             bpm = compute_bpm(f"{song_path}.{FORMAT}")
 
@@ -97,8 +155,8 @@ def add_song(songs_folder):
                 "version": 1,
                 "uniqueId": random.randint(100000000, 999999999),
                 "songName": name,
-                "performedBy": [video["channel"]],
-                "writtenBy": [video["channel"]],
+                "performedBy": [channel],
+                "writtenBy": [channel],
                 "seed": random.randint(100000000, 999999999),
                 "tempo": round(bpm, 2),
                 "customTempoSections": [],
@@ -113,4 +171,74 @@ def add_song(songs_folder):
             with open(f"{folder}/Meta.json", "w") as f:
                 json.dump(meta, f, indent=2)
 
-    print("All songs downloaded successfully!")
+            progress["value"] += 100 / len(rows)
+            frame.update_idletasks()
+
+    frame.destroy()  # Close the add song frame
+    create_add_frame(tab=tab, songs_folder=songs_folder)  # Recreate the add song frame
+    messagebox.showwarning(
+        "Download Complete",
+        "Some songs failed to download:\n\n" + "\n".join(failed)
+        if failed
+        else "All songs downloaded successfully!",
+    )
+
+
+def create_add_frame(tab: ttk.Frame, songs_folder: StringVar) -> None:
+    add_frame = ttk.Frame(tab)
+    add_frame.pack(fill="both", expand=True)
+
+    create_entry_with_button(
+        frame=add_frame,
+        entry_var=songs_folder,
+        entry_state="readonly",
+        button_text="Change Folder",
+        button_command=lambda: songs_folder.set(
+            filedialog.askdirectory(
+                initialdir=songs_folder.get(),
+                title="Select Folder",
+                mustexist=True,
+                parent=add_frame,
+            )
+        ),
+        label_text="Import folder",
+    )
+
+    search_value = StringVar()
+    create_entry_with_button(
+        frame=add_frame,
+        entry_var=search_value,
+        button_text="Search",
+        button_command=lambda: get_search_results(
+            search_value.get(), search_table, download_table
+        ),
+        label_text="Search for a song to add:",
+    )
+
+    search_table = create_results_table(
+        add_frame, "Double-click a song to add it to the download list:"
+    )
+    download_table = create_results_table(
+        add_frame, "Double-click a song to remove it from the download list:"
+    )
+
+    download_label = ttk.Label(add_frame, text="")
+    download_label.pack(anchor="w", padx=10, pady=(10, 0))
+    download_progress = ttk.Progressbar(
+        add_frame, orient="horizontal", mode="determinate"
+    )
+    download_progress.pack(fill="x", padx=10, pady=(0, 10))
+
+    download_button = ttk.Button(
+        add_frame,
+        text="Download Songs",
+        command=lambda: download_selected_songs(
+            download_table=download_table,
+            progress=download_progress,
+            label=download_label,
+            frame=add_frame,
+            tab=tab,
+            songs_folder=songs_folder,
+        ),
+    )
+    download_button.pack(pady=10)
